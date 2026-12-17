@@ -234,6 +234,16 @@ class RAGQueryRequest(BaseModel):
     )
 
 
+class RAGRetrieveResponse(BaseModel):
+    """Retrieval-only response with ranked code chunks and latency/cache telemetry."""
+
+    query: str
+    retrieved_chunks: list[RetrievedChunkModel]
+    strategy_used: str = "hybrid"
+    retrieval_ms: float = 0.0
+    cache_hit: bool | None = None
+
+
 class RAGQueryResponse(BaseModel):
     """Grounded answer with verified citations, retrieval context, and strategy metrics."""
 
@@ -706,13 +716,10 @@ def create_app(
             completed_at=job.completed_at,
         )
 
-    @app.post("/v1/rag/query", response_model=RAGQueryResponse)
-    async def rag_query(
+    def _prepare_rag_request(
         payload: RAGQueryRequest, request: Request
-    ) -> RAGQueryResponse:
+    ) -> tuple[RetrievalStrategy, MetadataFilter]:
         principal = require_principal(request)
-        await apply_rate_limit(request, principal)
-
         if principal is not None and not payload.repo_id:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -726,8 +733,6 @@ def create_app(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail="retrieval_strategy must be 'dense', 'bm25', or 'hybrid'.",
             )
-        strategy = RetrievalStrategy(strat_str)
-
         metadata_filter = MetadataFilter(
             repo_id=payload.repo_id,
             languages=tuple(payload.languages) if payload.languages else (),
@@ -736,6 +741,92 @@ def create_app(
             else (),
             symbol_only=payload.symbol_only,
         )
+        return RetrievalStrategy(strat_str), metadata_filter
+
+    def _to_retrieved_chunk_models(
+        results: list[Any], *, include_debug_info: bool
+    ) -> list[RetrievedChunkModel]:
+        chunks_data: list[RetrievedChunkModel] = []
+        for r in results:
+            dbg = None
+            if include_debug_info and r.debug_info:
+                dbg = RetrievalDebugInfoModel(
+                    dense_rank=r.debug_info.dense_rank,
+                    dense_score=r.debug_info.dense_score,
+                    bm25_rank=r.debug_info.bm25_rank,
+                    bm25_score=r.debug_info.bm25_score,
+                    rerank_boost=r.debug_info.rerank_boost,
+                    fusion_score=r.debug_info.fusion_score,
+                )
+            chunks_data.append(
+                RetrievedChunkModel(
+                    chunk_id=r.chunk.chunk_id,
+                    file_path=r.chunk.file_path,
+                    start_line=r.chunk.start_line,
+                    end_line=r.chunk.end_line,
+                    symbol_name=r.chunk.symbol_name,
+                    language=r.chunk.language,
+                    content=r.chunk.content,
+                    score=round(r.score, 4),
+                    debug_info=dbg,
+                )
+            )
+        return chunks_data
+
+    @app.post("/v1/rag/retrieve", response_model=RAGRetrieveResponse)
+    async def rag_retrieve(
+        payload: RAGQueryRequest, request: Request
+    ) -> RAGRetrieveResponse:
+        principal = require_principal(request)
+        await apply_rate_limit(request, principal)
+        strategy, metadata_filter = _prepare_rag_request(payload, request)
+
+        try:
+            rag_svc = _get_rag_service(request)
+            t0 = time.perf_counter()
+            results = await rag_svc.retrieve(
+                query=payload.query,
+                strategy=strategy,
+                filter=metadata_filter,
+                top_k=payload.top_k,
+            )
+            retrieval_ms = (time.perf_counter() - t0) * 1000
+            cache_hit = getattr(rag_svc.retriever, "last_cache_hit", None)
+        except (
+            EmbeddingConfigurationError,
+            VectorStoreConfigurationError,
+        ) as error:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=str(error),
+            ) from error
+        except (
+            EmbeddingProviderError,
+            VectorStoreError,
+            RAGError,
+        ) as error:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"Could not retrieve context from repository index: {error}",
+            ) from error
+
+        return RAGRetrieveResponse(
+            query=payload.query,
+            retrieved_chunks=_to_retrieved_chunk_models(
+                results, include_debug_info=payload.include_debug_info
+            ),
+            strategy_used=strategy.value,
+            retrieval_ms=retrieval_ms,
+            cache_hit=cache_hit,
+        )
+
+    @app.post("/v1/rag/query", response_model=RAGQueryResponse)
+    async def rag_query(
+        payload: RAGQueryRequest, request: Request
+    ) -> RAGQueryResponse:
+        principal = require_principal(request)
+        await apply_rate_limit(request, principal)
+        strategy, metadata_filter = _prepare_rag_request(payload, request)
 
         try:
             rag_svc = _get_rag_service(request)
@@ -788,31 +879,9 @@ def create_app(
             for c in response.citations
         ]
 
-        chunks_data = []
-        for r in response.retrieved_chunks:
-            dbg = None
-            if payload.include_debug_info and r.debug_info:
-                dbg = RetrievalDebugInfoModel(
-                    dense_rank=r.debug_info.dense_rank,
-                    dense_score=r.debug_info.dense_score,
-                    bm25_rank=r.debug_info.bm25_rank,
-                    bm25_score=r.debug_info.bm25_score,
-                    rerank_boost=r.debug_info.rerank_boost,
-                    fusion_score=r.debug_info.fusion_score,
-                )
-            chunks_data.append(
-                RetrievedChunkModel(
-                    chunk_id=r.chunk.chunk_id,
-                    file_path=r.chunk.file_path,
-                    start_line=r.chunk.start_line,
-                    end_line=r.chunk.end_line,
-                    symbol_name=r.chunk.symbol_name,
-                    language=r.chunk.language,
-                    content=r.chunk.content,
-                    score=round(r.score, 4),
-                    debug_info=dbg,
-                )
-            )
+        chunks_data = _to_retrieved_chunk_models(
+            response.retrieved_chunks, include_debug_info=payload.include_debug_info
+        )
 
         return RAGQueryResponse(
             query=response.query,
@@ -921,6 +990,12 @@ def create_app(
                 default_timeout_seconds=request.app.state.settings.tool_timeout_seconds,
                 max_output_chars=request.app.state.settings.tool_max_output_chars,
                 rag_service=rag_svc,
+                sandbox_mode=request.app.state.settings.sandbox_mode,
+                sandbox_docker_image=request.app.state.settings.sandbox_docker_image,
+                sandbox_memory_limit=request.app.state.settings.sandbox_memory_limit,
+                sandbox_cpu_limit=request.app.state.settings.sandbox_cpu_limit,
+                sandbox_pids_limit=request.app.state.settings.sandbox_pids_limit,
+                sandbox_tmpfs_size=request.app.state.settings.sandbox_tmpfs_size,
             )
             tool_registry = create_engineering_tool_registry(eng_context)
         else:
@@ -1181,6 +1256,12 @@ def create_app(
                     allowed_roots=settings.allowed_repository_roots,
                     default_timeout_seconds=float(settings.agent_step_timeout_seconds),
                     rag_service=rag_service,
+                    sandbox_mode=settings.sandbox_mode,
+                    sandbox_docker_image=settings.sandbox_docker_image,
+                    sandbox_memory_limit=settings.sandbox_memory_limit,
+                    sandbox_cpu_limit=settings.sandbox_cpu_limit,
+                    sandbox_pids_limit=settings.sandbox_pids_limit,
+                    sandbox_tmpfs_size=settings.sandbox_tmpfs_size,
                 )
             except (RepositoryAccessError, IngestionError, PathSecurityError) as err:
                 req_id = raw_body.get("id") if isinstance(raw_body, dict) else None

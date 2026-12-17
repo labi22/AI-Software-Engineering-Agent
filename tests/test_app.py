@@ -399,3 +399,37 @@ def test_tenant_cannot_claim_another_organizations_repository(tmp_path: Path):
     assert created.status_code == 200
     assert forbidden.status_code == 403
     assert cross_tenant_query.status_code == 403
+
+
+def test_rag_retrieve_endpoint_skips_llm_generation(tmp_path: Path):
+    repo = tmp_path / "retrieve-repo"
+    repo.mkdir()
+    (repo / "rates.py").write_text("def zero_rate(t: float) -> float:\n    return 0.05\n", encoding="utf-8")
+
+    class NoGenerateLLMClient(FakeLLMClient):
+        async def generate(self, *args, **kwargs):
+            raise AssertionError("LLM generate() should not be called by /v1/rag/retrieve")
+
+    client = TestClient(create_app(
+        settings=fake_settings(allowed_roots=(repo,)),
+        client_factory=lambda _: NoGenerateLLMClient(),
+        embedding_factory=lambda _: FakeEmbeddingClient(dimension=32),
+        vector_store_factory=lambda _: InMemoryVectorStore(),
+    ))
+
+    ingest_resp = client.post(
+        "/v1/repositories/ingest",
+        json={"repository_path": str(repo), "repo_id": "rates-repo"},
+    )
+    assert ingest_resp.status_code == 200
+
+    resp = client.post(
+        "/v1/rag/retrieve",
+        json={"query": "zero_rate", "repo_id": "rates-repo", "top_k": 3},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["strategy_used"] == "hybrid"
+    assert body["retrieval_ms"] >= 0.0
+    assert len(body["retrieved_chunks"]) >= 1
+    assert body["retrieved_chunks"][0]["file_path"] == "rates.py"

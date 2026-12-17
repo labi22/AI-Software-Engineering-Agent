@@ -51,6 +51,7 @@ services:
       - EMBEDDING_PROVIDER=huggingface
       - VECTOR_STORE_TYPE=pgvector
       - AUTH_ENABLED=false
+      - RATE_LIMIT_PER_MINUTE=${RATE_LIMIT_PER_MINUTE:-60}
       - ALLOWED_REPOSITORY_ROOTS=/repos
     volumes:
       - D:/:/repos/D

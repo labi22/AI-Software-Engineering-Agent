@@ -45,6 +45,12 @@ class Settings:
     llm_retry_base_delay: float = 1.0
     llm_retry_max_delay: float = 10.0
     idempotency_ttl_seconds: int = 86400
+    sandbox_mode: str = "subprocess"
+    sandbox_docker_image: str = "python:3.11-slim"
+    sandbox_memory_limit: str = "256m"
+    sandbox_cpu_limit: str = "0.5"
+    sandbox_pids_limit: int = 64
+    sandbox_tmpfs_size: str = "64m"
 
     @classmethod
     def from_environment(cls, environ: Mapping[str, str] | None = None) -> "Settings":
@@ -160,6 +166,17 @@ class Settings:
         if auth_enabled and not db_url:
             raise ValueError("DATABASE_URL must be configured when AUTH_ENABLED=true for durable tenant ownership.")
 
+        sandbox_mode = environment.get("SANDBOX_MODE", "subprocess").strip().lower()
+        if sandbox_mode not in ("subprocess", "docker"):
+            raise ValueError("SANDBOX_MODE must be 'subprocess' or 'docker'.")
+
+        try:
+            sandbox_pids_limit = int(environment.get("SANDBOX_PIDS_LIMIT", "64"))
+        except ValueError as error:
+            raise ValueError("SANDBOX_PIDS_LIMIT must be an integer.") from error
+        if sandbox_pids_limit <= 0:
+            raise ValueError("SANDBOX_PIDS_LIMIT must be greater than zero.")
+
         return cls(
             llm_provider=provider,
             llm_model=environment.get("LLM_MODEL", default_model).strip(),
@@ -194,4 +211,10 @@ class Settings:
             llm_retry_base_delay=float(environment.get("LLM_RETRY_BASE_DELAY", "1.0")),
             llm_retry_max_delay=float(environment.get("LLM_RETRY_MAX_DELAY", "10.0")),
             idempotency_ttl_seconds=int(environment.get("IDEMPOTENCY_TTL_SECONDS", "86400")),
+            sandbox_mode=sandbox_mode,
+            sandbox_docker_image=environment.get("SANDBOX_DOCKER_IMAGE", "python:3.11-slim").strip(),
+            sandbox_memory_limit=environment.get("SANDBOX_MEMORY_LIMIT", "256m").strip(),
+            sandbox_cpu_limit=environment.get("SANDBOX_CPU_LIMIT", "0.5").strip(),
+            sandbox_pids_limit=sandbox_pids_limit,
+            sandbox_tmpfs_size=environment.get("SANDBOX_TMPFS_SIZE", "64m").strip(),
         )

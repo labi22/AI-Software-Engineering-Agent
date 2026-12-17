@@ -40,6 +40,9 @@ dev = [
     "httpx>=0.27,<1.0",
     "pytest-asyncio>=0.23,<1.0",
 ]
+load = [
+    "locust>=2.29,<3.0",
+]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]

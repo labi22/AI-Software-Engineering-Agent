@@ -190,3 +190,171 @@ def test_create_engineering_tool_registry_registers_all_six_tools(sample_repo: P
     tool_names = set(registry.list_names())
     expected = {"list_files", "read_file", "search_code", "run_python", "run_tests", "git_diff", "final_answer"}
     assert expected.issubset(tool_names)
+
+
+def _docker_available() -> bool:
+    import shutil
+    import subprocess
+
+    if not shutil.which("docker"):
+        return False
+    try:
+        res = subprocess.run(
+            ["docker", "info"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            check=False,
+        )
+        return res.returncode == 0
+    except OSError:
+        return False
+
+
+def test_build_docker_python_command_flags(sample_repo: Path):
+    from ai_software_engineering_agent.safety import build_docker_python_command
+
+    cmd = build_docker_python_command(
+        code="print(1)",
+        repo_root=sample_repo,
+        container_name="test-sandbox-1",
+    )
+    joined = " ".join(cmd)
+    assert "--network none" in joined
+    assert "--read-only" in joined
+    assert "--memory 256m" in joined
+    assert "--cpus 0.5" in joined
+    assert "--pids-limit 64" in joined
+    assert "--cap-drop ALL" in joined
+    assert "--security-opt no-new-privileges" in joined
+    assert "--tmpfs /tmp:rw,noexec,nosuid,size=64m" in joined
+    assert f"{sample_repo.resolve()}:/workspace:ro" in cmd
+
+
+@pytest.mark.asyncio
+async def test_run_python_docker_mode_kills_on_timeout_and_fails_closed(
+    sample_repo: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    recorded_cmds: list[tuple[str, ...]] = []
+
+    class FakeTimeoutProcess:
+        returncode = None
+
+        async def communicate(self):
+            await asyncio.sleep(5)
+            return b"", b""
+
+        def kill(self):
+            self.returncode = -9
+
+        async def wait(self):
+            return -9
+
+    class FakeCleanupProcess:
+        returncode = 0
+
+        async def wait(self):
+            return 0
+
+    async def fake_exec(*args, **kwargs):
+        recorded_cmds.append(args)
+        if args[:2] == ("docker", "run"):
+            return FakeTimeoutProcess()
+        return FakeCleanupProcess()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+
+    context = EngineeringToolContext(repo_root=sample_repo, sandbox_mode="docker")
+    handler = create_run_python_handler(context)
+    res = await handler({"code": "while True: pass", "timeout_seconds": 0.05}, AgentState(task="test"))
+
+    assert "Execution Timeout Error" in res
+    assert recorded_cmds[0][:2] == ("docker", "run")
+    assert "--network" in recorded_cmds[0] and "none" in recorded_cmds[0]
+    assert any(cmd[:2] == ("docker", "kill") for cmd in recorded_cmds)
+    assert any(cmd[:2] == ("docker", "rm") for cmd in recorded_cmds)
+
+    # Fail closed if docker CLI is unavailable (never fall back to unsandboxed subprocess)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(side_effect=FileNotFoundError("no docker")))
+    err_res = await handler({"code": "print('hi')"}, AgentState(task="test"))
+    assert "Sandbox Error: Docker is required" in err_res
+
+
+@pytest.mark.skipif(not _docker_available(), reason="Docker daemon not available")
+@pytest.mark.asyncio
+async def test_docker_sandbox_blocks_network_access(sample_repo: Path):
+    context = EngineeringToolContext(repo_root=sample_repo, sandbox_mode="docker")
+    handler = create_run_python_handler(context)
+    code = (
+        "import socket\n"
+        "s = socket.socket()\n"
+        "s.settimeout(2)\n"
+        "s.connect(('1.1.1.1', 80))\n"
+    )
+    res = await handler({"code": code, "timeout_seconds": 10.0}, AgentState(task="net"))
+    assert "Exit Code: 0" not in res
+
+
+@pytest.mark.skipif(not _docker_available(), reason="Docker daemon not available")
+@pytest.mark.asyncio
+async def test_docker_sandbox_blocks_repo_writes_but_allows_tmp(sample_repo: Path):
+    context = EngineeringToolContext(repo_root=sample_repo, sandbox_mode="docker")
+    handler = create_run_python_handler(context)
+    code = (
+        "with open('/tmp/ok.txt', 'w') as f:\n"
+        "    f.write('ok')\n"
+        "try:\n"
+        "    with open('/workspace/pwned.txt', 'w') as f:\n"
+        "        f.write('bad')\n"
+        "    print('WROTE_REPO')\n"
+        "except OSError as e:\n"
+        "    print('BLOCKED_REPO_WRITE', e.errno)\n"
+    )
+    res = await handler({"code": code, "timeout_seconds": 10.0}, AgentState(task="ro"))
+    assert "BLOCKED_REPO_WRITE" in res
+    assert "WROTE_REPO" not in res
+    assert not (sample_repo / "pwned.txt").exists()
+
+
+@pytest.mark.skipif(not _docker_available(), reason="Docker daemon not available")
+@pytest.mark.asyncio
+async def test_docker_sandbox_contains_fork_bomb(sample_repo: Path):
+    context = EngineeringToolContext(repo_root=sample_repo, sandbox_mode="docker", sandbox_pids_limit=64)
+    handler = create_run_python_handler(context)
+    code = (
+        "import os\n"
+        "pids = []\n"
+        "try:\n"
+        "    for _ in range(200):\n"
+        "        pid = os.fork()\n"
+        "        if pid == 0:\n"
+        "            import time; time.sleep(1); os._exit(0)\n"
+        "        pids.append(pid)\n"
+        "except OSError as e:\n"
+        "    print('FORK_CONTAINED', e.errno)\n"
+    )
+    res = await handler({"code": code, "timeout_seconds": 10.0}, AgentState(task="fork"))
+    assert "FORK_CONTAINED" in res or "Execution Timeout Error" in res
+
+
+@pytest.mark.skipif(not _docker_available(), reason="Docker daemon not available")
+@pytest.mark.asyncio
+async def test_docker_sandbox_kills_memory_bomb(sample_repo: Path):
+    context = EngineeringToolContext(repo_root=sample_repo, sandbox_mode="docker", sandbox_memory_limit="256m")
+    handler = create_run_python_handler(context)
+    code = "data = bytearray(512 * 1024 * 1024)\nprint('ALLOCATED')\n"
+    res = await handler({"code": code, "timeout_seconds": 15.0}, AgentState(task="mem"))
+    assert "ALLOCATED" not in res
+    assert "Exit Code: 0" not in res
+
+
+@pytest.mark.skipif(not _docker_available(), reason="Docker daemon not available")
+@pytest.mark.asyncio
+async def test_docker_sandbox_times_out_long_loop(sample_repo: Path):
+    context = EngineeringToolContext(repo_root=sample_repo, sandbox_mode="docker")
+    handler = create_run_python_handler(context)
+    res = await handler({"code": "while True:\n    pass\n", "timeout_seconds": 1.5}, AgentState(task="loop"))
+    assert "Execution Timeout Error" in res

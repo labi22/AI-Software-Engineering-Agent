@@ -190,6 +190,30 @@ Measured against the live 4-service Docker stack (`evals/benchmark_results.md`):
    python scripts/benchmark_production.py --url http://127.0.0.1:8000 --output evals/benchmark_results.md
    ```
 
+### Retrieval Load Test (Locust)
+
+Load-tests `POST /v1/rag/retrieve` (retrieval only, zero LLM calls) across 10, 25, and 50 simultaneous users for 60s each against the full 4-service Docker Compose stack (`pgvector` + Redis), comparing cold vs. warm Redis embedding cache:
+
+- **Hardware**: 12 vCPUs, 7.3 GB RAM (Windows host running Docker Desktop)
+- **Exact command**:
+  ```bash
+  pip install -e ".[load]"
+  RATE_LIMIT_PER_MINUTE=100000 docker compose up -d --build
+  python scripts/run_load_test.py --host http://127.0.0.1:8000 --repo-id fixed-income-platform
+  ```
+
+| Cache | Users | RPS | p50 | p95 | p99 | Error Rate |
+| --- | --- | --- | --- | --- | --- | --- |
+| cold | 10 | 9.6 | 990.0 ms | 1700.0 ms | 1900.0 ms | 0.00% |
+| cold | 25 | 10.8 | 2200.0 ms | 2900.0 ms | 3900.0 ms | 0.00% |
+| cold | 50 | 6.2 | 4200.0 ms | 28000.0 ms | 29000.0 ms | 0.00% |
+| warm | 10 | 28.9 | 310.0 ms | 570.0 ms | 920.0 ms | 0.00% |
+| warm | 25 | 31.2 | 770.0 ms | 1000.0 ms | 1200.0 ms | 0.00% |
+| warm | 50 | 26.2 | 1500.0 ms | 2500.0 ms | 10000.0 ms | 0.00% |
+
+- **Takeaway**: Across 6,575 requests (`0.00%` error rate), the warm Redis embedding cache delivers **2.9×–4.2× higher throughput** (peaking at `31.2 RPS` at 25 users) and **2.8×–3.2× lower p50 latency** compared to cold CPU embedding inference. (Note: `51.5 ms` p50 in the production benchmark above is single-client sequential latency; under 10–50 concurrent users on a single API worker, warm p50 is `310–1500 ms`.)
+- Raw CSV outputs are saved to `evals/load_test_{cold,warm}_{10,25,50}u_stats.csv`.
+
 ### CI Retrieval Regression Gate
 
 [![CI](https://github.com/labi22/AI-Software-Engineering-Agent/actions/workflows/ci.yml/badge.svg)](https://github.com/labi22/AI-Software-Engineering-Agent/actions/workflows/ci.yml)
@@ -223,6 +247,22 @@ See [`.env.example`](.env.example) for the full list of environment variables:
 | `REDIS_URL` | Redis connection URL (cache, rate limits, idempotency) | `None` |
 | `ALLOWED_REPOSITORY_ROOTS` | Comma-separated approved local directory roots | Empty (`/repos` in Compose) |
 | `AUTH_ENABLED` | Require `X-API-Key` authentication on protected endpoints | `false` |
+| `SANDBOX_MODE` | `run_python` execution mode (`subprocess` or `docker`) | `subprocess` |
+| `SANDBOX_DOCKER_IMAGE` | Ephemeral container image for `SANDBOX_MODE=docker` | `python:3.11-slim` |
+
+### Security & Sandbox Threat Model (`run_python`)
+
+When `SANDBOX_MODE=docker`, `run_python` executes code inside an ephemeral, uniquely named container with:
+
+```text
+--network none --read-only --tmpfs /tmp:rw,noexec,nosuid,size=64m
+--memory 256m --cpus 0.5 --pids-limit 64 --cap-drop ALL --security-opt no-new-privileges
+-v <repo_root>:/workspace:ro
+```
+
+- **Fail-closed**: If `SANDBOX_MODE=docker` and the Docker CLI/daemon is unavailable, execution fails with `Sandbox Error` rather than silently downgrading to an unsandboxed subprocess.
+- **Hard timeout cleanup**: Exceeding `timeout_seconds` triggers `docker kill` + `docker rm -f` on the container name so infinite loops cannot linger.
+- **Containerized API limitation (Docker socket threat model)**: When the `api` service itself runs inside Docker, launching sibling containers requires mounting `/var/run/docker.sock`, which grants root-equivalent access to the host Docker daemon. For multi-tenant production deployments, isolate code execution behind a dedicated **sandbox runner service** (separate host/VM with no access to PostgreSQL, Redis, or API keys) or use **gVisor / Firecracker microVMs** rather than mounting the Docker socket into the public API container.
 
 ## Tests
 
@@ -241,6 +281,7 @@ pytest -v --tb=short
 ├── .env.example                    # Environment configuration reference
 ├── docs/
 │   ├── IMPLEMENTATION_PLAN.md      # Architecture & implementation plan
+│   ├── RESUME_AND_INTERVIEW_NOTES.md # Benchmark, load-test & sandbox threat model notes
 │   └── TASKS.md                    # Engineering task breakdown
 ├── evals/
 │   ├── benchmark.json            # 25 pinned retrieval evaluation queries

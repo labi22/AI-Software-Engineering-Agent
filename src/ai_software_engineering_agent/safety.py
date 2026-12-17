@@ -167,3 +167,51 @@ def sanitize_pytest_args(args: Sequence[str]) -> list[str]:
             )
 
     return sanitized
+
+
+def build_docker_python_command(
+    *,
+    code: str,
+    repo_root: Path,
+    container_name: str,
+    image: str = "python:3.11-slim",
+    memory_limit: str = "256m",
+    cpu_limit: str = "0.5",
+    pids_limit: int = 64,
+    tmpfs_size: str = "64m",
+) -> list[str]:
+    """Build a hardened, ephemeral Docker command for isolated Python execution."""
+    return [
+        "docker",
+        "run",
+        "--rm",
+        "--name",
+        container_name,
+        "--network",
+        "none",
+        "--read-only",
+        "--tmpfs",
+        f"/tmp:rw,noexec,nosuid,size={tmpfs_size}",
+        "--memory",
+        memory_limit,
+        "--cpus",
+        cpu_limit,
+        "--pids-limit",
+        str(pids_limit),
+        "--cap-drop",
+        "ALL",
+        "--security-opt",
+        "no-new-privileges",
+        "-v",
+        f"{repo_root.resolve()}:/workspace:ro",
+        "-w",
+        "/workspace",
+        "-e",
+        "PYTHONPATH=/workspace",
+        "-e",
+        "PYTHONUNBUFFERED=1",
+        image,
+        "python",
+        "-c",
+        code,
+    ]

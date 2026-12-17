@@ -8,6 +8,7 @@ import os
 import re
 import sys
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
@@ -17,6 +18,7 @@ from .ingestion import DEFAULT_EXCLUDED_DIRS, DEFAULT_EXCLUDED_EXTENSIONS, MAX_F
 from .safety import (
     CommandSecurityError,
     PathSecurityError,
+    build_docker_python_command,
     sanitize_git_ref,
     sanitize_pytest_args,
     truncate_output,
@@ -35,6 +37,12 @@ class EngineeringToolContext:
     default_timeout_seconds: float = 30.0
     max_output_chars: int = 8000
     rag_service: Any | None = None
+    sandbox_mode: str = "subprocess"
+    sandbox_docker_image: str = "python:3.11-slim"
+    sandbox_memory_limit: str = "256m"
+    sandbox_cpu_limit: str = "0.5"
+    sandbox_pids_limit: int = 64
+    sandbox_tmpfs_size: str = "64m"
 
 
 # ---------------------------------------------------------------------------
@@ -451,8 +459,23 @@ def create_search_code_handler(context: EngineeringToolContext) -> ToolHandler:
     return search_code_handler
 
 
+async def _cleanup_docker_container(container_name: str) -> None:
+    """Forcefully stop and remove an ephemeral sandbox container after timeout."""
+    for subcmd in ("kill", "rm"):
+        args = ["docker", subcmd, "-f", container_name] if subcmd == "rm" else ["docker", subcmd, container_name]
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *args,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            await asyncio.wait_for(proc.wait(), timeout=5.0)
+        except (OSError, asyncio.TimeoutError):
+            pass
+
+
 def create_run_python_handler(context: EngineeringToolContext) -> ToolHandler:
-    """Create run_python handler executing Python scripts in an isolated subprocess."""
+    """Create run_python handler executing Python scripts in an isolated sandbox."""
 
     async def run_python_handler(arguments: dict[str, Any], state: AgentState) -> str:
         code = arguments.get("code", "")
@@ -462,23 +485,43 @@ def create_run_python_handler(context: EngineeringToolContext) -> ToolHandler:
         timeout_sec = min(float(arguments.get("timeout_seconds", 10.0)), 30.0)
         start_time = time.time()
 
-        # Build clean environment with PYTHONPATH pointing to repository root
-        sub_env = os.environ.copy()
-        existing_pythonpath = sub_env.get("PYTHONPATH", "")
-        repo_str = str(context.repo_root.resolve())
-        sub_env["PYTHONPATH"] = f"{repo_str}{os.pathsep}{existing_pythonpath}" if existing_pythonpath else repo_str
-        sub_env["PYTHONUNBUFFERED"] = "1"
+        use_docker = context.sandbox_mode == "docker"
+        container_name = f"ai-swe-sandbox-{uuid.uuid4().hex[:12]}" if use_docker else ""
 
         try:
-            process = await asyncio.create_subprocess_exec(
-                context.python_executable,
-                "-c",
-                code,
-                cwd=str(context.repo_root),
-                env=sub_env,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
+            if use_docker:
+                cmd = build_docker_python_command(
+                    code=code,
+                    repo_root=context.repo_root,
+                    container_name=container_name,
+                    image=context.sandbox_docker_image,
+                    memory_limit=context.sandbox_memory_limit,
+                    cpu_limit=context.sandbox_cpu_limit,
+                    pids_limit=context.sandbox_pids_limit,
+                    tmpfs_size=context.sandbox_tmpfs_size,
+                )
+                process = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+            else:
+                # Build clean environment with PYTHONPATH pointing to repository root
+                sub_env = os.environ.copy()
+                existing_pythonpath = sub_env.get("PYTHONPATH", "")
+                repo_str = str(context.repo_root.resolve())
+                sub_env["PYTHONPATH"] = f"{repo_str}{os.pathsep}{existing_pythonpath}" if existing_pythonpath else repo_str
+                sub_env["PYTHONUNBUFFERED"] = "1"
+
+                process = await asyncio.create_subprocess_exec(
+                    context.python_executable,
+                    "-c",
+                    code,
+                    cwd=str(context.repo_root),
+                    env=sub_env,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
 
             try:
                 stdout_bytes, stderr_bytes = await asyncio.wait_for(
@@ -491,9 +534,13 @@ def create_run_python_handler(context: EngineeringToolContext) -> ToolHandler:
                     await process.wait()
                 except OSError:
                     pass
+                if use_docker:
+                    await _cleanup_docker_container(container_name)
                 return f"Execution Timeout Error: Script exceeded {timeout_sec:.1f}s timeout limit."
 
         except OSError as exc:
+            if use_docker:
+                return f"Sandbox Error: Docker is required when SANDBOX_MODE=docker: {exc}"
             return f"Subprocess Error: Failed to execute Python: {exc}"
 
         duration = time.time() - start_time
