@@ -28,3 +28,43 @@ jobs:
       - name: Run test suite
         run: |
           pytest -v --tb=short
+
+  retrieval-regression-gate:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies (with HuggingFace embeddings)
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev,parsers,huggingface]"
+
+      - name: Cache HuggingFace model
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: hf-model-${{ runner.os }}-all-MiniLM-L6-v2
+
+      - name: Clone pinned sample repository
+        run: |
+          git clone https://github.com/labi22/Fixed-Income-Analytics-Bond-Valuation-Platform.git /tmp/sample-repo
+          git -C /tmp/sample-repo checkout d60ed53c58c4ecd1a3bb052d685a0e76cc6b5417
+
+      - name: Run retrieval regression gate
+        run: |
+          python scripts/run_eval.py \
+            --repo /tmp/sample-repo \
+            --dataset evals/benchmark.json \
+            --embedding-provider huggingface \
+            --retrieval-only \
+            --strategy hybrid_rrf_boost \
+            --min-recall-at-5 0.95 \
+            --min-mrr 0.75

@@ -371,6 +371,37 @@ def format_benchmark_markdown_table(benchmark_results: dict[str, StrategyBenchma
     return "\n".join(lines)
 
 
+def check_regression_thresholds(
+    benchmark_results: dict[str, StrategyBenchmarkResult],
+    *,
+    strategy: str = "hybrid_rrf_boost",
+    min_recall_at_5: float | None = None,
+    min_mrr: float | None = None,
+) -> list[str]:
+    """Validate retrieval benchmark results against minimum quality thresholds.
+
+    Returns a list of human-readable failure messages; empty list means all gates passed.
+    """
+    if strategy not in benchmark_results:
+        available = ", ".join(sorted(benchmark_results.keys()))
+        return [f"Strategy '{strategy}' not found in benchmark results (available: {available})."]
+
+    metrics = benchmark_results[strategy].metrics
+    failures: list[str] = []
+
+    if min_recall_at_5 is not None and metrics.recall_at_5 < min_recall_at_5:
+        failures.append(
+            f"Recall@5 regression for '{strategy}': {metrics.recall_at_5:.4f} < {min_recall_at_5:.4f}"
+        )
+
+    if min_mrr is not None and metrics.mrr < min_mrr:
+        failures.append(
+            f"MRR regression for '{strategy}': {metrics.mrr:.4f} < {min_mrr:.4f}"
+        )
+
+    return failures
+
+
 # ---------------------------------------------------------------------------
 # Answer Evaluation
 # ---------------------------------------------------------------------------

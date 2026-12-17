@@ -173,9 +173,12 @@ Measured against the live 4-service Docker stack (`evals/benchmark_results.md`):
 1. **Retrieval & Groq Generation Evaluation**:
    ```bash
    git clone https://github.com/labi22/Fixed-Income-Analytics-Bond-Valuation-Platform.git /tmp/sample-repo
+   git -C /tmp/sample-repo checkout d60ed53c58c4ecd1a3bb052d685a0e76cc6b5417
    export GROQ_API_KEY="your_groq_api_key"
    python scripts/run_eval.py \
      --repo /tmp/sample-repo \
+     --dataset evals/benchmark.json \
+     --embedding-provider huggingface \
      --eval-generation \
      --llm-provider groq \
      --max-gen-queries 25 \
@@ -186,6 +189,23 @@ Measured against the live 4-service Docker stack (`evals/benchmark_results.md`):
    docker compose up -d --build
    python scripts/benchmark_production.py --url http://127.0.0.1:8000 --output evals/benchmark_results.md
    ```
+
+### CI Retrieval Regression Gate
+
+[![CI](https://github.com/labi22/AI-Software-Engineering-Agent/actions/workflows/ci.yml/badge.svg)](https://github.com/labi22/AI-Software-Engineering-Agent/actions/workflows/ci.yml)
+
+**How the gate works**: On every push and pull request to `main`, the `retrieval-regression-gate` job in [`.github/workflows/ci.yml`](.github/workflows/ci.yml) clones the sample repository at pinned commit `d60ed53c58c4ecd1a3bb052d685a0e76cc6b5417` (preventing score drift from upstream edits), restores the cached `sentence-transformers/all-MiniLM-L6-v2` HuggingFace model, and runs [`scripts/run_eval.py`](scripts/run_eval.py) in `--retrieval-only` mode against [`evals/benchmark.json`](evals/benchmark.json). If `hybrid_rrf_boost` drops below `--min-recall-at-5 0.95` or `--min-mrr 0.75` (set slightly under the 1.000 Recall@5 and 0.800 MRR baseline to avoid noise), the script exits with code `1` and fails the build.
+
+```bash
+python scripts/run_eval.py \
+  --repo /tmp/sample-repo \
+  --dataset evals/benchmark.json \
+  --embedding-provider huggingface \
+  --retrieval-only \
+  --strategy hybrid_rrf_boost \
+  --min-recall-at-5 0.95 \
+  --min-mrr 0.75
+```
 
 ## Configuration
 
@@ -223,6 +243,7 @@ pytest -v --tb=short
 │   ├── IMPLEMENTATION_PLAN.md      # Architecture & implementation plan
 │   └── TASKS.md                    # Engineering task breakdown
 ├── evals/
+│   ├── benchmark.json            # 25 pinned retrieval evaluation queries
 │   ├── benchmark_results.md        # Live production API & Redis cache benchmark
 │   ├── benchmark_results.json      # Raw production benchmark metrics
 │   ├── eval_results_groq.md        # 25-query retrieval + Groq generation eval

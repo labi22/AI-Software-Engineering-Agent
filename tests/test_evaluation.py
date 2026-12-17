@@ -14,6 +14,7 @@ from ai_software_engineering_agent.evaluation import (
     PerQueryGenerationResult,
     RetrievalMetrics,
     StrategyBenchmarkResult,
+    check_regression_thresholds,
     compute_hit_at_k,
     compute_mrr,
     compute_precision_at_k,
@@ -368,3 +369,51 @@ def test_format_generation_markdown_table() -> None:
     assert "85.0%" in table_md
     assert "70.0%" in table_md
     assert "| 5 " in table_md
+
+
+def test_check_regression_thresholds_passes_and_fails() -> None:
+    """Regression gate passes above thresholds and reports clear failures below."""
+    benchmark_results = {
+        "hybrid_rrf_boost": StrategyBenchmarkResult(
+            strategy_name="Hybrid (RRF k=60) + Symbol Boost",
+            metrics=RetrievalMetrics(
+                hit_at_1=0.60,
+                hit_at_3=1.00,
+                hit_at_5=1.00,
+                recall_at_5=1.00,
+                precision_at_5=0.448,
+                mrr=0.800,
+                total_queries=25,
+            ),
+            duration_seconds=1.0,
+            query_results=[],
+        )
+    }
+
+    assert (
+        check_regression_thresholds(
+            benchmark_results,
+            strategy="hybrid_rrf_boost",
+            min_recall_at_5=0.95,
+            min_mrr=0.75,
+        )
+        == []
+    )
+
+    failures = check_regression_thresholds(
+        benchmark_results,
+        strategy="hybrid_rrf_boost",
+        min_recall_at_5=1.05,
+        min_mrr=0.85,
+    )
+    assert len(failures) == 2
+    assert "Recall@5 regression" in failures[0]
+    assert "MRR regression" in failures[1]
+
+    missing = check_regression_thresholds(
+        benchmark_results,
+        strategy="unknown_strategy",
+        min_recall_at_5=0.95,
+    )
+    assert len(missing) == 1
+    assert "not found" in missing[0]

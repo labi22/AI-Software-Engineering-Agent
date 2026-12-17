@@ -16,6 +16,7 @@ sys.path.insert(0, str(ROOT_DIR / "src"))
 from ai_software_engineering_agent.config import Settings
 from ai_software_engineering_agent.embeddings import FakeEmbeddingClient
 from ai_software_engineering_agent.evaluation import (
+    check_regression_thresholds,
     evaluate_generation,
     format_benchmark_markdown_table,
     format_generation_markdown_table,
@@ -37,6 +38,10 @@ async def run_evaluation(
     llm_model: str | None = None,
     embedding_provider: str = "fake",
     embedding_model: str | None = None,
+    retrieval_only: bool = False,
+    strategy: str = "hybrid_rrf_boost",
+    min_recall_at_5: float | None = None,
+    min_mrr: float | None = None,
 ) -> None:
     repo_path = Path(repo_path_str).resolve()
     if not repo_path.exists():
@@ -169,9 +174,9 @@ async def run_evaluation(
             )
             failure_reports.append(report_item)
 
-    # 2. Run generation evaluation if requested
+    # 2. Run generation evaluation if requested (skipped in retrieval-only mode)
     gen_section = ""
-    if eval_generation:
+    if eval_generation and not retrieval_only:
         print(f"\nRunning generation fidelity evaluation on {min(max_gen_queries, len(questions))} queries...")
         gen_result = await evaluate_generation(
             rag_service=rag_service,
@@ -225,10 +230,29 @@ async def run_evaluation(
         out_path = Path(output_path_str)
         out_path.write_text(report_content, encoding="utf-8")
         print(f"\nSaved full benchmark report to: {out_path.resolve()}")
-    else:
+    elif not retrieval_only:
         out_path = ROOT_DIR / "eval_results.md"
         out_path.write_text(report_content, encoding="utf-8")
         print(f"\nSaved full benchmark report to: {out_path.resolve()}")
+
+    if min_recall_at_5 is not None or min_mrr is not None:
+        gate_failures = check_regression_thresholds(
+            benchmark_results,
+            strategy=strategy,
+            min_recall_at_5=min_recall_at_5,
+            min_mrr=min_mrr,
+        )
+        if gate_failures:
+            print("\nREGRESSION GATE FAILED:")
+            for msg in gate_failures:
+                print(f"  - {msg}")
+            sys.exit(1)
+        target_metrics = benchmark_results[strategy].metrics
+        print(
+            f"\nREGRESSION GATE PASSED ({strategy}): "
+            f"Recall@5={target_metrics.recall_at_5:.4f} (min={min_recall_at_5}), "
+            f"MRR={target_metrics.mrr:.4f} (min={min_mrr})"
+        )
 
 
 def main() -> None:
@@ -240,8 +264,8 @@ def main() -> None:
     )
     parser.add_argument(
         "--dataset",
-        default="data/eval_questions.json",
-        help="Path to evaluation questions JSON file",
+        default="evals/benchmark.json",
+        help="Path to evaluation questions JSON file (default: evals/benchmark.json)",
     )
     parser.add_argument(
         "--output",
@@ -281,6 +305,29 @@ def main() -> None:
         default="sentence-transformers/all-MiniLM-L6-v2",
         help="Model name for embeddings (default: sentence-transformers/all-MiniLM-L6-v2)",
     )
+    parser.add_argument(
+        "--retrieval-only",
+        action="store_true",
+        help="Run retrieval evaluation only (skip generation and default root report output)",
+    )
+    parser.add_argument(
+        "--strategy",
+        default="hybrid_rrf_boost",
+        choices=["dense", "bm25", "hybrid_rrf", "hybrid_rrf_boost"],
+        help="Retrieval strategy to validate against regression thresholds (default: hybrid_rrf_boost)",
+    )
+    parser.add_argument(
+        "--min-recall-at-5",
+        type=float,
+        default=None,
+        help="Fail with exit code 1 if Recall@5 for --strategy is below this threshold (e.g. 0.95)",
+    )
+    parser.add_argument(
+        "--min-mrr",
+        type=float,
+        default=None,
+        help="Fail with exit code 1 if MRR for --strategy is below this threshold (e.g. 0.75)",
+    )
     args = parser.parse_args()
 
     asyncio.run(
@@ -294,6 +341,10 @@ def main() -> None:
             llm_model=args.llm_model,
             embedding_provider=args.embedding_provider,
             embedding_model=args.embedding_model,
+            retrieval_only=args.retrieval_only,
+            strategy=args.strategy,
+            min_recall_at_5=args.min_recall_at_5,
+            min_mrr=args.min_mrr,
         )
     )
 
