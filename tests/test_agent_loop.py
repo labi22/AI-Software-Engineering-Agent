@@ -1,4 +1,4 @@
-"""Tests for the Day 7 ReAct agent loop, state machine, tool registry, and API endpoint."""
+"""Tests for the ReAct agent loop, state machine, tool registry, and API endpoint."""
 
 from __future__ import annotations
 

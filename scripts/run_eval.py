@@ -152,14 +152,20 @@ async def run_evaluation(
 
         # Document top 3 failure cases
         for idx, f in enumerate(failures[:3], start=1):
+            diagnosis = (
+                "Expected file is present below rank 1; compare per-strategy "
+                "ranking/debug scores before assigning a cause."
+                if f.mrr > 0
+                else "Expected file was not retrieved in the top 5; inspect the "
+                "query, labels, and retrieved chunk content before assigning a cause."
+            )
             report_item = (
                 f"### Failure Case {idx}: Query {f.question_id}\n"
                 f"- **Question**: {f.question}\n"
                 f"- **Expected File**: `{', '.join(f.expected_files)}`\n"
                 f"- **Retrieved Files (Top 5)**: `{', '.join(f.retrieved_files[:5])}`\n"
                 f"- **MRR Score**: `{f.mrr:.3f}` (Rank: {int(1/f.mrr) if f.mrr > 0 else 'Not in top 5'})\n"
-                f"- **Root Cause Analysis**: Common file imports or overlapping class definitions between "
-                f"dashboard callers and core calculation engines.\n"
+                f"- **Evidence-based diagnosis**: {diagnosis}\n"
             )
             failure_reports.append(report_item)
 

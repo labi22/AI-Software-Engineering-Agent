@@ -32,7 +32,11 @@ class RAGError(RuntimeError):
     """Base error for RAG operations."""
 
 
-def format_context_prompt(retrieval_results: Sequence[RetrievalResult]) -> str:
+def format_context_prompt(
+    retrieval_results: Sequence[RetrievalResult],
+    *,
+    max_tokens: int = 4000,
+) -> str:
     """Format retrieved code chunks into a grounded context prompt with citation instructions."""
     if not retrieval_results:
         return (
@@ -40,13 +44,34 @@ def format_context_prompt(retrieval_results: Sequence[RetrievalResult]) -> str:
             "Please indicate that no relevant code was retrieved from the ingested repository."
         )
 
+    # Use a conservative, dependency-free estimate to bound a request before
+    # it reaches the provider, even if stored chunk metadata is inaccurate.
+    def estimate_tokens(text: str) -> int:
+        return max(1, len(text) // 4)
+
     context_sections: list[str] = []
+    used_tokens = 0
     for idx, res in enumerate(retrieval_results, start=1):
         chunk = res.chunk
         symbol_text = f", Symbol: {chunk.symbol_name}" if chunk.symbol_name else ""
         header = f"[{idx}] File: {chunk.file_path} (Lines {chunk.start_line}-{chunk.end_line}{symbol_text})"
         section = f"{header}\n```\n{chunk.content}\n```"
+        section_tokens = estimate_tokens(section)
+        remaining = max_tokens - used_tokens
+        if remaining <= 0:
+            break
+        if section_tokens > remaining:
+            # Keep a labelled, citeable prefix instead of overflowing the
+            # provider budget or silently omitting the selected chunk.
+            content_budget_chars = max(0, remaining * 4 - len(header) - 24)
+            if content_budget_chars <= 0:
+                break
+            section = f"{header}\n```\n{chunk.content[:content_budget_chars]}\n```\n[truncated]"
+            section_tokens = estimate_tokens(section)
         context_sections.append(section)
+        used_tokens += section_tokens
+        if section_tokens > remaining:
+            break
 
     context_str = "\n\n".join(context_sections)
 
@@ -214,13 +239,17 @@ class RAGService:
                 total_tokens += chunk.token_count
                 all_chunks.append(chunk)
 
+        # Embed first so an embedding error does not discard a searchable
+        # repository. Then replace both indexes to remove stale chunks. This
+        # also removes prior chunks when a repository is now empty.
+        embeddings: list[list[float]] = []
         if all_chunks:
-            # 1. Index in BM25 lexical engine
-            self.bm25_index.index_chunks(all_chunks)
-
-            # 2. Embed and persist in VectorStore
             chunk_texts = [c.content for c in all_chunks]
             embeddings = await self.embedding_client.embed(chunk_texts)
+        await self.vector_store.delete_repository(spec.repo_id)
+        self.bm25_index.delete_repository(spec.repo_id)
+        if all_chunks:
+            self.bm25_index.index_chunks(all_chunks)
             await self.vector_store.store_chunks(all_chunks, embeddings)
 
         return IngestionSummary(
@@ -272,13 +301,17 @@ class RAGService:
         retrieval_ms = (time.perf_counter() - retrieval_start) * 1000
         cache_hit = getattr(self.retriever, "last_cache_hit", None)
 
-        system_instruction = format_context_prompt(retrieval_results)
+        system_instruction = format_context_prompt(
+            retrieval_results,
+            max_tokens=self.settings.rag_context_max_tokens,
+        )
 
         generation_start = time.perf_counter()
         llm_response = await self.llm_client.generate(
             LLMRequest(
                 prompt=query,
                 system_instruction=system_instruction,
+                max_completion_tokens=self.settings.rag_max_completion_tokens,
             )
         )
         generation_ms = (time.perf_counter() - generation_start) * 1000

@@ -1,193 +1,130 @@
 # AI Software Engineering Agent
 
-A repository-agnostic AI software engineering assistant that scans, ingests, indexes, and retrieves code to answer technical engineering questions with precise source and line-number citations — and an agentic ReAct loop that reasons across multiple retrieval steps to solve complex tasks.
+[![CI](https://github.com/labi22/AI-Software-Engineering-Agent/actions/workflows/ci.yml/badge.svg)](https://github.com/labi22/AI-Software-Engineering-Agent/actions/workflows/ci.yml)
 
-## Features
+A multi-service AI software engineering assistant that ingests repositories, builds hybrid dense + lexical code indexes, and runs a **LangGraph ReAct agent** with **Groq function-calling** (plus OpenAI, Ollama, and offline mock support) to answer engineering questions and verify changes with exact file and line-number citations.
 
-- **FastAPI REST API**: Endpoints for text generation, repository ingestion, grounded hybrid RAG querying, and agentic task execution.
-- **Repository Ingestion & Safe Discovery**: Ingests approved local paths or public HTTPS GitHub repositories using isolated shallow clones, strict resource limits, and automatic cleanup; ignores binary, build, cache, lock, and symlinked files.
-- **Syntax & Line-Aware Code Chunking**: Python AST extraction plus optional Tree-sitter symbol extraction for JavaScript/TypeScript/TSX, Java, Go, and C#; malformed and unsupported files safely fall back to line-window chunks with exact line ranges.
-- **BM25 Lexical Search Engine**: In-memory Okapi BM25 index with a code tokenizer handling `snake_case`, `camelCase`, and code identifiers.
-- **Hybrid Retrieval (Reciprocal Rank Fusion)**: Blends dense semantic embeddings and sparse lexical BM25 rankings ($k=60$) with an exact symbol definition reranker.
-- **Metadata Filtering**: Scopes queries by repository ID, file path glob patterns (e.g. `models/*.py`), programming language, or named code symbols only.
-- **Citation Verification & Grounding**: Automatically verifies line-range overlap for LLM citations against retrieved context to flag hallucinations.
-- **ReAct Agent Loop**: Multi-step reasoning agent that selects tools, observes results, and iterates until it has a complete answer — with full step-by-step trace in every response.
-- **Safe Engineering Tools**: Suite of 6 secure tools (`list_files`, `read_file`, `search_code`, `run_python`, `run_tests`, `git_diff`) with canonical path validation, process sandboxing, timeouts, and output limits.
-- **Model Context Protocol (MCP)**: Standards-based JSON-RPC 2.0 interface exposing all engineering tools and repository files to external clients (Claude Desktop, Cursor, IDEs) via `POST /v1/mcp` and a stdio transport loop. The agent can also consume tools from any external MCP server via `MCPClient` + `MCPToolAdapter`.
-- **Provider-Neutral Architecture**: Supports OpenAI (`gpt-5.2`, `text-embedding-3-small`), PostgreSQL with `pgvector`, and 100% offline fake mocks for development/testing.
+## Key Highlights
 
-## Architecture Overview
+- **LangGraph ReAct Agent (`langgraph_agent.py`)**: Compiled `StateGraph` orchestration using `CustomChatModel` (`langchain_adapters.py`), bound tool schemas, and checkpointing (`MemorySaver` / PostgreSQL) with full step-by-step execution traces.
+- **Groq Function-Calling & Provider-Neutral LLM Layer**: Native tool-calling with Groq (`openai/gpt-oss-20b` default in Docker Compose, `llama-3.3-70b-versatile` in CLI/config), OpenAI, Ollama, or offline `fake` clients, protected by RPM admission control and exponential-backoff retries.
+- **4-Service Production Stack (`docker-compose.yml`)**:
+  - `api` — FastAPI REST & JSON-RPC 2.0 MCP server
+  - `worker` — Background worker for asynchronous repository ingestion jobs
+  - `postgres` — PostgreSQL 16 + `pgvector` for embeddings, durable jobs, tenant auth, and agent run persistence
+  - `redis` — Redis 7 for embedding caching, per-tenant sliding-window rate limiting, idempotency keys, and concurrency control
+- **Hybrid Code Retrieval (RRF + Symbol Reranking)**: Combines dense semantic embeddings (`pgvector` / HuggingFace / OpenAI) with Okapi BM25 (`snake_case` / `camelCase` code tokenizer) using Reciprocal Rank Fusion ($k=60$) and exact symbol-definition boosting.
+- **Syntax & Line-Aware Chunking**: Python AST extraction plus optional Tree-sitter symbol extraction (JS/TS/TSX, Java, Go, C#), falling back cleanly to sliding line-window chunks.
+- **Safe Engineering Tools & MCP**: 6 sandboxed tools (`list_files`, `read_file`, `search_code`, `run_python`, `run_tests`, `git_diff`) with canonical path confinement, timeouts, and output caps — exposed via both the agent and `POST /v1/mcp` (plus stdio transport).
+
+## Architecture
+
+```mermaid
+flowchart TB
+    Client["Client / IDE (REST or MCP)"] --> API["api (FastAPI + LangGraphAgent)"]
+
+    subgraph Services["Docker Compose Stack (4 Services)"]
+        API
+        Worker["worker (Async Ingestion)"]
+        Postgres[("postgres (pgvector, jobs, auth, runs)")]
+        Redis[("redis (embedding cache, rate limits, idempotency)")]
+    end
+
+    API <-->|"Embeddings, RAG, Jobs, Auth"| Postgres
+    API <-->|"Cache, Rate Limit, Concurrency"| Redis
+    Worker <-->|"Claim & Update Ingestion Jobs"| Postgres
+    Worker -->|"Index Code Chunks"| Postgres
+    API <-->|"Tool / Function Calling"| LLM["LLM Provider (Groq / OpenAI / Ollama)"]
+```
+
+### LangGraph Agent Execution Flow
 
 ```
 POST /v1/agent/run
        │
        ▼
-  Agent.run(task)
+  LangGraphAgent (compiled StateGraph)
        │
   ┌────┴─────────────────────────────────────┐
-  │            ReAct Loop                    │
-  │                                          │
-  │  THINK: LLM reasons about the task       │
+  │  agent node (CustomChatModel + tools)    │
   │     │                                    │
-  │     ├─ <tool_call> found ──► ACT         │
-  │     │                          │         │
-  │     │                       OBSERVE      │
-  │     │                       (tool runs)  │
-  │     │                          │         │
-  │     └──────────── loop ◄───────┘         │
+  │     ├─ tool_calls ──► tools node         │
+  │     │                    │               │
+  │     │                 ToolRegistry       │
+  │     │                 (sandboxed tools)  │
+  │     │                    │               │
+  │     └─────── loop ◄──────┘               │
   │                                          │
-  │  or: plain text ──► direct answer        │
+  │  or: final answer ──► END                │
   │  or: step budget exhausted ──► ERROR     │
   └──────────────────────────────────────────┘
        │
        ▼
-  AgentResult  { answer, status, steps[], citations[], duration_ms }
+  AgentResult { answer, status, steps[], citations[], duration_ms }
 ```
 
-## Prerequisites
+## Quick Start (One-Command Docker Compose)
 
-- Python 3.11+
-- An OpenAI API key (for live inference; offline mock mode available for tests)
-- PostgreSQL + pgvector (optional for durable vector persistence)
+### Prerequisites
 
-## Setup & Local Run
+- Docker & Docker Compose
+- A Groq API key (`GROQ_API_KEY`) or OpenAI API key (`OPENAI_API_KEY`)
 
-Install the project with development dependencies:
+### 1. Configure Environment & Start All 4 Services
 
-```powershell
-python -m pip install -e .[dev]
+```bash
+cp .env.example .env
+# Add your GROQ_API_KEY (or OPENAI_API_KEY) to .env
+docker compose up -d --build
 ```
 
-Enable multi-language Tree-sitter parsing (recommended for deployed ingestion):
+This starts `postgres`, `redis`, `api` (port `8000`), and `worker`.
+Interactive OpenAPI docs are available at `http://127.0.0.1:8000/docs`, and health status is at `http://127.0.0.1:8000/health`.
 
-```powershell
-python -m pip install -e .[dev,parsers]
-```
+### 2. Local Development Setup (Without Docker)
 
-Configure your environment:
-
-```powershell
-Copy-Item .env.example .env
-$env:OPENAI_API_KEY = "your_openai_api_key"
-$env:ALLOWED_REPOSITORY_ROOTS = "D:/Yield_Curve_Construction_and_Bond_Valuation_&_Risk_Lab"
-```
-
-Start the service:
-
-```powershell
+```bash
+python -m pip install -e ".[dev,parsers]"
+cp .env.example .env
 uvicorn ai_software_engineering_agent.app:app --reload
 ```
 
-Interactive OpenAPI documentation is available at `http://127.0.0.1:8000/docs`.
+## API Usage Examples (`curl`)
 
-## API Usage Examples
+### 1. Ingest a Public GitHub Repository
 
-### 1. Ingest a Repository
-
-```powershell
-Invoke-RestMethod -Method Post `
-  -Uri "http://127.0.0.1:8000/v1/repositories/ingest" `
-  -ContentType "application/json" `
-  -Body '{"repository_path": "D:/Yield_Curve_Construction_and_Bond_Valuation_&_Risk_Lab", "repo_id": "bond-lab"}'
-```
-
-For a public GitHub repository, provide `github_url` instead of `repository_path`. Only canonical public `https://github.com/<owner>/<repository>` URLs are accepted; SSH URLs, credentials, query strings, arbitrary Git hosts, and redirects are not supported.
-
-```powershell
-Invoke-RestMethod -Method Post `
-  -Uri "http://127.0.0.1:8000/v1/repositories/ingest" `
-  -ContentType "application/json" `
-  -Body '{
+```bash
+curl -X POST http://127.0.0.1:8000/v1/repositories/ingest \
+  -H "Content-Type: application/json" \
+  -d '{
     "github_url": "https://github.com/labi22/Fixed-Income-Analytics-Bond-Valuation-Platform",
     "ref": "main",
     "repo_id": "fixed-income-platform"
   }'
 ```
 
-Response:
-```json
-{
-  "repo_id": "bond-lab",
-  "files_scanned": 27,
-  "files_parsed": 27,
-  "chunks_created": 166,
-  "total_tokens": 144464,
-  "status": "success"
-}
-```
+For asynchronous background ingestion handled by the `worker` service, use `POST /v1/repositories/ingest/async` and poll `GET /v1/repositories/ingest/jobs/{job_id}`.
 
-### 2. Run the Agent on a Task
+### 2. Run the LangGraph Agent on a Task
 
-```powershell
-Invoke-RestMethod -Method Post `
-  -Uri "http://127.0.0.1:8000/v1/agent/run" `
-  -ContentType "application/json" `
-  -Body '{
-    "task": "How is zero_rate calculated in the yield curve module? Show me the relevant code and run the tests to verify it.",
-    "repository_path": "D:/Yield_Curve_Construction_and_Bond_Valuation_&_Risk_Lab",
+```bash
+curl -X POST http://127.0.0.1:8000/v1/agent/run \
+  -H "Content-Type: application/json" \
+  -d '{
+    "task": "How is zero_rate calculated in the yield curve module? Show the relevant code and run tests to verify.",
+    "repo_id": "fixed-income-platform",
     "max_steps": 10
   }'
 ```
 
-Response:
-```json
-{
-  "request_id": "a3f1e2b4-...",
-  "task": "How is zero_rate calculated...",
-  "answer": "The zero_rate function in yield_curve/rates.py (lines 15-45) bootstraps spot rates...",
-  "status": "finished",
-  "total_steps": 3,
-  "duration_ms": 1842.5,
-  "steps": [
-    {
-      "step_number": 1,
-      "status": "thinking",
-      "reasoning": "I should search for zero_rate in the codebase first.",
-      "tool_name": null,
-      "tool_arguments": null,
-      "observation": null,
-      "is_error": false
-    },
-    {
-      "step_number": 1,
-      "status": "acting",
-      "reasoning": null,
-      "tool_name": "search_code",
-      "tool_arguments": {"query": "zero_rate yield curve"},
-      "observation": null,
-      "is_error": false
-    },
-    {
-      "step_number": 1,
-      "status": "observing",
-      "reasoning": null,
-      "tool_name": null,
-      "tool_arguments": null,
-      "observation": "Found 3 relevant code chunks: [1] yield_curve/rates.py:15-45...",
-      "is_error": false
-    }
-  ],
-  "citations": [
-    {
-      "file_path": "yield_curve/rates.py",
-      "start_line": 15,
-      "end_line": 45,
-      "symbol_name": "zero_rate",
-      "is_verified": true
-    }
-  ]
-}
-```
-
 ### 3. Query Codebase with Hybrid Retrieval & Verified Citations
 
-```powershell
-Invoke-RestMethod -Method Post `
-  -Uri "http://127.0.0.1:8000/v1/rag/query" `
-  -ContentType "application/json" `
-  -Body '{
+```bash
+curl -X POST http://127.0.0.1:8000/v1/rag/query \
+  -H "Content-Type: application/json" \
+  -d '{
     "query": "How is zero-coupon yield curve bootstrapped?",
-    "repo_id": "bond-lab",
+    "repo_id": "fixed-income-platform",
     "top_k": 5,
     "retrieval_strategy": "hybrid",
     "path_patterns": ["*.py"],
@@ -195,190 +132,134 @@ Invoke-RestMethod -Method Post `
   }'
 ```
 
-Response:
-```json
-{
-  "query": "How is zero-coupon yield curve bootstrapped?",
-  "answer": "The yield curve is bootstrapped iteratively across par instruments in [yield_curve/rates.py:15-45]...",
-  "citations": [
-    {
-      "file_path": "yield_curve/rates.py",
-      "start_line": 15,
-      "end_line": 45,
-      "symbol_name": "zero_rate",
-      "is_verified": true
-    }
-  ],
-  "retrieved_chunks": [
-    {
-      "chunk_id": "chk_123",
-      "file_path": "yield_curve/rates.py",
-      "start_line": 15,
-      "end_line": 45,
-      "symbol_name": "zero_rate",
-      "language": "python",
-      "score": 0.1964,
-      "debug_info": {
-        "dense_rank": 1,
-        "bm25_rank": 1,
-        "rerank_boost": 0.25,
-        "fusion_score": 0.0328
-      }
-    }
-  ],
-  "model": "gpt-5.2",
-  "provider": "openai",
-  "strategy_used": "hybrid"
-}
+### 4. Call Tools via MCP (`POST /v1/mcp`)
+
+```bash
+curl -X POST http://127.0.0.1:8000/v1/mcp \
+  -H "Content-Type: application/json" \
+  -H "X-Repo-ID: fixed-income-platform" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
 ```
 
-### 4. Call Tools and Read Resources via MCP
+## Benchmarks & Evaluation
 
-```powershell
-# List available tools
-Invoke-RestMethod -Method Post `
-  -Uri "http://127.0.0.1:8000/v1/mcp" `
-  -ContentType "application/json" `
-  -Headers @{"X-Repository-Path"="D:/bond-lab"; "X-Repo-ID"="bond-lab"} `
-  -Body '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
+### Retrieval & Generation Benchmark (25 Queries)
 
-# Call a tool
-Invoke-RestMethod -Method Post `
-  -Uri "http://127.0.0.1:8000/v1/mcp" `
-  -ContentType "application/json" `
-  -Headers @{"X-Repository-Path"="D:/bond-lab"; "X-Repo-ID"="bond-lab"} `
-  -Body '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read_file","arguments":{"file_path":"yield_curve/rates.py"}}}'
+Measured on the Fixed-Income / Bond Valuation codebase (14 files, 83 chunks) with Groq generation (`evals/eval_results_groq.md`):
 
-# List repository resources
-Invoke-RestMethod -Method Post `
-  -Uri "http://127.0.0.1:8000/v1/mcp" `
-  -ContentType "application/json" `
-  -Headers @{"X-Repository-Path"="D:/bond-lab"; "X-Repo-ID"="bond-lab"} `
-  -Body '{"jsonrpc":"2.0","id":3,"method":"resources/list","params":{}}'
-```
+| Retrieval Strategy | Hit@1 | Hit@3 | Hit@5 | Recall@5 | Precision@5 | MRR | Latency / Query |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Dense | 92.0% | 100.0% | 100.0% | 100.0% | 52.0% | 0.960 | 59.3 ms |
+| BM25 | 60.0% | 72.0% | 88.0% | 88.0% | 36.8% | 0.687 | 1.2 ms |
+| Hybrid (RRF k=60) | 84.0% | 100.0% | 100.0% | 100.0% | 44.8% | 0.913 | 71.9 ms |
+| Hybrid (RRF k=60) + Symbol Boost | 60.0% | 100.0% | 100.0% | 100.0% | 44.8% | 0.800 | 85.5 ms |
 
-Response (tools/list):
-```json
-{
-  "jsonrpc": "2.0",
-  "id": 1,
-  "result": {
-    "tools": [
-      {"name": "list_files", "description": "List files and directories...", "inputSchema": {...}},
-      {"name": "read_file",  "description": "Read file content...",          "inputSchema": {...}},
-      {"name": "search_code","description": "Perform a fast text or regex grep...", "inputSchema": {...}},
-      {"name": "run_python", "description": "Execute a Python script...",    "inputSchema": {...}},
-      {"name": "run_tests",  "description": "Run the repository test suite...", "inputSchema": {...}},
-      {"name": "git_diff",   "description": "View read-only git diff...",    "inputSchema": {...}}
-    ]
-  }
-}
-```
+- **Groq Generation (25 queries)**: `92.0%` Mean Faithfulness, `90.0%` Mean Symbol Recall, `67/71` Verified Citations.
 
-### 5. Direct Generation
+### Production API Latency & Agent Benchmark
 
-```powershell
-Invoke-RestMethod -Method Post `
-  -Uri "http://127.0.0.1:8000/v1/generate" `
-  -ContentType "application/json" `
-  -Body '{"prompt": "Explain the purpose of a yield curve in two sentences."}'
-```
+Measured against the live 4-service Docker stack (`evals/benchmark_results.md`):
+
+| Metric | Measured Result |
+| --- | --- |
+| RAG Recall@5 (27 hybrid queries) | 100.0% |
+| Retrieval (embed + hybrid search) p50 / mean | 51.5 ms / 68.6 ms |
+| Redis Embedding Cache Hit Rate (runs 2–10) | 100.0% |
+| Agent Runs (n=20) median / mean duration | 24.0 s / 26.1 s (0 errors) |
+| Agent Average Citations / Reasoning Steps | 9.5 citations / 2.5 steps |
+
+### Reproduce Benchmarks
+
+1. **Retrieval & Groq Generation Evaluation**:
+   ```bash
+   git clone https://github.com/labi22/Fixed-Income-Analytics-Bond-Valuation-Platform.git /tmp/sample-repo
+   export GROQ_API_KEY="your_groq_api_key"
+   python scripts/run_eval.py \
+     --repo /tmp/sample-repo \
+     --eval-generation \
+     --llm-provider groq \
+     --max-gen-queries 25 \
+     --output evals/eval_results_groq.md
+   ```
+2. **Live 4-Service Production Benchmark**:
+   ```bash
+   docker compose up -d --build
+   python scripts/benchmark_production.py --url http://127.0.0.1:8000 --output evals/benchmark_results.md
+   ```
 
 ## Configuration
 
-| Variable | Purpose | Default |
+See [`.env.example`](.env.example) for the full list of environment variables:
+
+| Variable | Purpose | Default (`config.py` / Compose) |
 | --- | --- | --- |
-| `OPENAI_API_KEY` | Credential for OpenAI LLM and embeddings | Required for live OpenAI calls |
-| `LLM_PROVIDER` | Selected LLM provider (`openai` or `fake`) | `openai` |
-| `LLM_MODEL` | LLM model identifier | `gpt-5.2` |
-| `LLM_REQUEST_TIMEOUT_SECONDS` | OpenAI request timeout | `30` |
-| `ALLOWED_REPOSITORY_ROOTS` | Comma-separated approved paths for ingestion/tools | Empty |
-| `EMBEDDING_PROVIDER` | Embedding provider (`openai` or `fake`) | `openai` |
-| `EMBEDDING_MODEL` | Embedding model identifier | `text-embedding-3-small` |
-| `EMBEDDING_DIMENSION` | Embedding vector dimension | `1536` |
-| `VECTOR_STORE_TYPE` | Vector store type (`memory` or `pgvector`) | `memory` |
-| `DATABASE_URL` | PostgreSQL connection URL for pgvector | `None` |
-| `CHUNK_SIZE_LINES` | Maximum line count per code chunk | `60` |
-| `CHUNK_OVERLAP_LINES` | Line overlap for sliding-window chunking | `15` |
-| `AGENT_MAX_STEPS` | Default step budget for the ReAct agent loop | `10` |
-| `GITHUB_CLONE_TIMEOUT_SECONDS` | Maximum duration for a remote clone | `60` |
-| `GITHUB_MAX_REPOSITORY_BYTES` | Maximum temporary clone and ingestible-source size | `104857600` (100 MiB) |
-| `GITHUB_MAX_FILES` | Maximum ingestible source/document files from a remote repository | `10000` |
-| `AUTH_ENABLED` | Require API-key authentication on non-health endpoints | `false` |
-| `AUTH_API_KEY_HASHES` | Comma-separated `key_id:sha256_digest:organization_id` credentials | Empty |
-
-Tree-sitter grammars are an optional `parsers` dependency extra. Without them,
-the service continues to ingest every supported text extension using line-window
-chunking, but it will not attach non-Python class/function symbols.
-
-When `AUTH_ENABLED=true`, `DATABASE_URL` is required and requests to generation, repository ingestion, RAG,
-agent, and MCP endpoints must include `X-API-Key`. Store only a SHA-256 digest
-of each API key in `AUTH_API_KEY_HASHES`; generate one locally with
-`python -c "import hashlib; print(hashlib.sha256(b'your-key').hexdigest())"`.
-The Postgres control plane initializes `tenant_organizations`, `tenant_api_keys`,
-and `tenant_repositories` idempotently. It persists organization/repository
-ownership and configured API-key hashes across restarts and API replicas. The
-in-memory ownership implementation is retained only for isolated local tests.
+| `LLM_PROVIDER` | LLM provider (`groq`, `openai`, `ollama`, `fake`) | `openai` (`groq` in Compose) |
+| `LLM_MODEL` | LLM model identifier | `gpt-4o-mini` (`openai/gpt-oss-20b` in Compose) |
+| `GROQ_API_KEY` | API key for Groq inference | Empty |
+| `OPENAI_API_KEY` | API key for OpenAI LLM and embeddings | Empty |
+| `EMBEDDING_PROVIDER` | Embedding provider (`openai`, `huggingface`, `fake`) | `openai` (`huggingface` in Compose) |
+| `VECTOR_STORE_TYPE` | Vector store backend (`memory`, `pgvector`) | `memory` (`pgvector` when `DATABASE_URL` is set) |
+| `DATABASE_URL` | PostgreSQL connection URL | `None` |
+| `REDIS_URL` | Redis connection URL (cache, rate limits, idempotency) | `None` |
+| `ALLOWED_REPOSITORY_ROOTS` | Comma-separated approved local directory roots | Empty (`/repos` in Compose) |
+| `AUTH_ENABLED` | Require `X-API-Key` authentication on protected endpoints | `false` |
 
 ## Tests
 
-Run the full automated test suite offline:
+Run the full automated test suite offline (uses injected fake LLM/embedding clients and in-memory stores — no API key or database required):
 
-```powershell
-pytest
+```bash
+pytest -v --tb=short
 ```
-
-All tests use injected fake LLM clients and in-memory vector stores - no OpenAI API key or database required.
-
-## Generation Evaluation With Groq
-
-Generation evaluation keeps embeddings offline and uses Groq only for answer generation. Set the key in the current PowerShell session; do not add it to a tracked file:
-
-```powershell
-$env:GROQ_API_KEY = "your_groq_api_key"
-.\.venv\Scripts\python.exe scripts\run_eval.py `
-  --repo "C:\Users\saksh\Yield Curve Construction and Bond Valuation & Risk Lab" `
-  --eval-generation `
-  --llm-provider groq `
-  --max-gen-queries 5 `
-  --output eval_results_groq.md
-```
-
-The runner defaults to `openai/gpt-oss-20b` for Groq. Use `--llm-model` to choose another available Groq model.
 
 ## Project Structure
 
-```
-src/ai_software_engineering_agent/
-├── agent.py            # ReAct agent loop, prompt builder, tool call parser
-├── agent_state.py      # AgentStatus, ToolCall, Observation, AgentStep, AgentState, AgentResult
-├── tools.py            # ToolSchema, ToolRegistry, built-in tool handlers
-├── engineering_tools.py# 6 safe engineering tools + EngineeringToolContext
-├── mcp.py              # MCPServer, MCPClient, MCPToolAdapter, JSON-RPC 2.0 engine, stdio transport
-├── app.py              # FastAPI app — all HTTP endpoints including /v1/agent/run and /v1/mcp
-├── config.py           # Settings loaded from environment variables
-├── llm.py              # LLM client abstraction (OpenAI adapter + fake)
-├── embeddings.py       # Embedding client abstraction (OpenAI adapter + fake)
-├── rag.py              # RAGService: ingest, retrieve, answer_query, citation validation
-├── retrieval.py        # HybridRetriever, RRF fusion, SymbolBoostReranker, QueryExpander
-├── lexical.py          # CodeTokenizer, BM25Index
-├── ingestion.py        # Repository scanner, AST chunker, sliding-window chunker
-├── models.py           # Shared dataclasses: Citation, CodeChunk, RetrievalResult, etc.
-├── safety.py           # Path confinement, git ref sanitization, pytest arg allowlist
-└── vector_store.py     # VectorStore abstraction (InMemory + pgvector)
-
-tests/
-├── test_agent.py                   # Day 1-2: keyword extraction, plan builder
-├── test_agent_loop.py              # Day 7: AgentState, ToolRegistry, Agent loop, /v1/agent/run
-├── test_agent_tools_integration.py # Day 8-9: end-to-end agent with engineering tools
-├── test_engineering_tools.py       # Day 8-9: list_files, read_file, search_code, run_python, run_tests, git_diff
-├── test_safety.py                  # Day 8-9: path validation, git ref sanitization, pytest arg allowlist
-├── test_mcp.py                     # Day 10: MCPServer, MCPClient, MCPToolAdapter, /v1/mcp endpoint
-├── test_app.py                     # Day 1-6: all other endpoints, settings, LLM adapter
-├── test_citations.py               # Day 5-6: citation verification
-├── test_hybrid_retrieval.py        # Day 5-6: RRF, symbol boost, hybrid retriever
-├── test_ingestion.py               # Day 3-4: chunking, file discovery
-├── test_lexical.py                 # Day 5-6: BM25 index, code tokenizer
-├── test_rag.py                     # Day 3-4: RAGService, ingest, retrieve
-└── test_vector_store.py            # Day 3-4: in-memory and pgvector stores
+```text
+├── .github/workflows/ci.yml        # GitHub Actions CI pipeline
+├── docker-compose.yml              # 4-service stack: postgres, redis, api, worker
+├── Dockerfile                      # Container build for api and worker
+├── .env.example                    # Environment configuration reference
+├── docs/
+│   ├── IMPLEMENTATION_PLAN.md      # Architecture & implementation plan
+│   └── TASKS.md                    # Engineering task breakdown
+├── evals/
+│   ├── benchmark_results.md        # Live production API & Redis cache benchmark
+│   ├── benchmark_results.json      # Raw production benchmark metrics
+│   ├── eval_results_groq.md        # 25-query retrieval + Groq generation eval
+│   └── eval_results_ecommerce.md   # Cross-repo retrieval eval
+├── scripts/
+│   ├── benchmark_production.py     # Live stack latency, cache & agent benchmark
+│   ├── run_eval.py                 # Offline/Groq retrieval & generation evaluator
+│   └── run_ecommerce_retrieval_eval.py
+├── src/ai_software_engineering_agent/
+│   ├── app.py                      # FastAPI app (REST + MCP endpoints)
+│   ├── langgraph_agent.py          # LangGraph compiled StateGraph ReAct agent
+│   ├── langchain_adapters.py       # CustomChatModel & tool-binding adapters
+│   ├── agent.py                    # Core agent prompt, parser & error types
+│   ├── agent_state.py              # AgentStatus, ToolCall, Observation, AgentResult
+│   ├── agent_persistence.py        # Durable agent run storage
+│   ├── checkpointer.py             # LangGraph state checkpointing
+│   ├── worker.py                   # Async background ingestion job worker
+│   ├── ingestion_jobs.py           # Ingestion job queue & state store
+│   ├── coordination.py             # Redis rate limiting, idempotency & caching
+│   ├── auth.py                     # Multi-tenant API-key auth & ownership
+│   ├── llm.py                      # Provider-neutral LLM client + Groq/OpenAI/fake
+│   ├── llm_admission.py            # RPM admission control & retry policy
+│   ├── embeddings.py               # OpenAI, HuggingFace & fake embedding clients
+│   ├── rag.py                      # RAGService: ingest, retrieve, answer, cite
+│   ├── retrieval.py                # HybridRetriever, RRF fusion, SymbolBoostReranker
+│   ├── lexical.py                  # CodeTokenizer & Okapi BM25Index
+│   ├── ingestion.py                # Repository scanner, AST & window chunker
+│   ├── tree_sitter_parsers.py      # Multi-language Tree-sitter symbol extraction
+│   ├── vector_store.py             # InMemoryVectorStore & PgVectorStore
+│   ├── tools.py                    # ToolSchema & ToolRegistry
+│   ├── engineering_tools.py        # 6 sandboxed engineering tools
+│   ├── mcp.py                      # JSON-RPC 2.0 MCP server, client & stdio transport
+│   ├── safety.py                   # Path confinement, git ref & pytest allowlists
+│   ├── metrics.py                  # Prometheus-style metrics endpoint helpers
+│   ├── logging_config.py           # Structured logging configuration
+│   ├── evaluation.py               # Retrieval & generation evaluation metrics
+│   ├── models.py                   # Shared dataclasses
+│   └── config.py                   # Environment-driven Settings
+└── tests/                          # Automated unit & integration test suite
 ```

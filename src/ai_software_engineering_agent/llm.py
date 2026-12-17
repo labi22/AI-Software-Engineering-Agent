@@ -46,6 +46,7 @@ class LLMRequest:
     system_instruction: str | None = None
     messages: list[dict[str, Any]] | None = None
     tools: list[dict[str, Any]] = field(default_factory=list)
+    max_completion_tokens: int | None = None
 
 
 @dataclass(frozen=True)
@@ -159,7 +160,7 @@ class OpenAIResponsesClient:
             # the model returning an empty message (no text, no tool calls) after
             # reasoning is complete.  8 192 gives enough headroom for two rounds of
             # tool use where observations can contain full file contents.
-            request_args["max_completion_tokens"] = 8_192
+            request_args["max_completion_tokens"] = request.max_completion_tokens or 8_192
             # These are Groq extensions that OpenAI SDK 2.54 does not expose as
             # typed Chat Completions arguments. ``extra_body`` forwards them
             # unchanged to Groq's OpenAI-compatible endpoint.

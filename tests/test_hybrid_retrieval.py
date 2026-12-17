@@ -65,8 +65,8 @@ def test_reciprocal_rank_fusion_merges_and_scores_correctly():
     assert fused[0].debug_info.bm25_rank == 1
 
 
-def test_symbol_boost_reranker_boosts_matching_symbols():
-    reranker = SymbolBoostReranker(symbol_exact_boost=0.3)
+def test_symbol_boost_reranker_uses_explicit_identifier_as_tie_breaker():
+    reranker = SymbolBoostReranker(max_relative_boost=0.05)
     c1 = CodeChunk(
         chunk_id="c1",
         repo_id="r1",
@@ -88,16 +88,32 @@ def test_symbol_boost_reranker_boosts_matching_symbols():
         content="def price_bond(): pass",
     )
 
-    # Initial ranking where c1 has higher baseline score than c2
+    # The exact identifier may break a close ranking, but cannot swamp it.
     candidates = [
         RetrievalResult(chunk=c1, score=0.8),
-        RetrievalResult(chunk=c2, score=0.6),
+        RetrievalResult(chunk=c2, score=0.79),
     ]
 
     reranked = reranker.rerank("How does price_bond work?", candidates)
     # c2 receives exact symbol boost and surpasses c1
     assert reranked[0].chunk.chunk_id == "c2"
     assert reranked[0].score > reranked[1].score
+
+
+def test_symbol_boost_ignores_generic_natural_language_token_overlap():
+    reranker = SymbolBoostReranker()
+    candidate = RetrievalResult(
+        chunk=CodeChunk(
+            chunk_id="c1", repo_id="r1", file_path="quality.py", start_line=1,
+            end_line=10, symbol_name="run_data_quality_checks", language="python",
+            content="def run_data_quality_checks(): pass",
+        ),
+        score=0.03,
+    )
+
+    reranked = reranker.rerank("How are data quality checks run hourly?", [candidate])
+
+    assert reranked[0].score == candidate.score
 
 
 def test_query_expander_adds_domain_synonyms():

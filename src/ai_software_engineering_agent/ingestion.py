@@ -64,6 +64,10 @@ DEFAULT_EXCLUDED_EXTENSIONS = {
     ".mp3",
     ".mp4",
     ".pdf",
+    # Notebook JSON contains duplicated source and arbitrary cell output.
+    # Exclude it by default; a future notebook-aware parser can opt in and
+    # index only de-duplicated code/Markdown cells.
+    ".ipynb",
     # Archives
     ".zip",
     ".tar",
@@ -382,23 +386,40 @@ def _chunk_python_ast(
                         method_symbol = f"{symbol_name}.{item.name}"
                         method_lines = lines[method_start - 1 : method_end]
                         method_content = "\n".join(method_lines)
-
-                        chunk_id = _generate_chunk_id(
-                            repo_id, doc.relative_path, method_start, method_end
-                        )
-                        chunks.append(
-                            CodeChunk(
-                                chunk_id=chunk_id,
-                                repo_id=repo_id,
-                                file_path=doc.relative_path,
-                                start_line=method_start,
-                                end_line=method_end,
-                                symbol_name=method_symbol,
-                                language="python",
-                                content=method_content,
-                                token_count=_estimate_tokens(method_content),
+                        # Methods used to bypass the size guard below: a large
+                        # method in a class was always emitted as one complete
+                        # chunk.  Apply the same declaration-size policy as
+                        # standalone functions and classes.
+                        if (method_end - method_start + 1) <= max_lines * 2:
+                            chunk_id = _generate_chunk_id(
+                                repo_id, doc.relative_path, method_start, method_end
                             )
-                        )
+                            chunks.append(
+                                CodeChunk(
+                                    chunk_id=chunk_id,
+                                    repo_id=repo_id,
+                                    file_path=doc.relative_path,
+                                    start_line=method_start,
+                                    end_line=method_end,
+                                    symbol_name=method_symbol,
+                                    language="python",
+                                    content=method_content,
+                                    token_count=_estimate_tokens(method_content),
+                                )
+                            )
+                        else:
+                            chunks.extend(
+                                _chunk_lines(
+                                    lines=method_lines,
+                                    base_start=method_start,
+                                    repo_id=repo_id,
+                                    relative_path=doc.relative_path,
+                                    language="python",
+                                    symbol_name=method_symbol,
+                                    max_lines=max_lines,
+                                    overlap=overlap,
+                                )
+                            )
 
             node_lines = lines[start_line - 1 : end_line]
             node_content = "\n".join(node_lines)

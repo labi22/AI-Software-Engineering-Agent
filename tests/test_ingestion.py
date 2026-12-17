@@ -59,6 +59,7 @@ def test_discover_files_ignores_excluded_dirs_and_binaries(tmp_path: Path):
     (pycache_dir / "main.cpython-311.pyc").write_bytes(b"\x00\x01\x02")
 
     (repo / "image.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+    (repo / "analysis.ipynb").write_text('{"cells": []}', encoding="utf-8")
 
     discovered = discover_files(repo)
     file_names = [p.name for p in discovered]
@@ -69,6 +70,7 @@ def test_discover_files_ignores_excluded_dirs_and_binaries(tmp_path: Path):
     assert "config" not in file_names
     assert "main.cpython-311.pyc" not in file_names
     assert "image.png" not in file_names
+    assert "analysis.ipynb" not in file_names
 
 
 @pytest.mark.parametrize(
@@ -162,6 +164,25 @@ def test_chunk_document_python_ast_extracts_functions_and_classes():
         assert c.file_path == "models/yield.py"
         assert c.start_line <= c.end_line
         assert len(c.content) > 0
+
+
+def test_chunk_document_splits_oversized_class_methods():
+    method_body = "\n".join(f"        value_{index} = {index}" for index in range(45))
+    code = f"class LargeCalculator:\n    def calculate(self):\n{method_body}\n        return value_0\n"
+    doc = FileDocument(
+        file_path=Path("large.py"),
+        relative_path="large.py",
+        language="python",
+        content=code,
+        line_count=len(code.splitlines()),
+        size_bytes=len(code.encode("utf-8")),
+    )
+
+    chunks = chunk_document(doc, repo_id="test-repo", max_lines=10, overlap=2)
+    method_chunks = [chunk for chunk in chunks if chunk.symbol_name == "LargeCalculator.calculate"]
+
+    assert len(method_chunks) > 1
+    assert all(chunk.end_line - chunk.start_line + 1 <= 10 for chunk in method_chunks)
 
 
 def test_chunk_document_sliding_window_for_markdown():

@@ -55,6 +55,23 @@ def test_format_context_prompt_includes_headers_and_guidelines():
     assert "RETRIEVED CONTEXT" in prompt
 
 
+def test_format_context_prompt_caps_and_marks_oversized_context():
+    chunk = CodeChunk(
+        chunk_id="large",
+        repo_id="repo1",
+        file_path="src/large.py",
+        start_line=1,
+        end_line=500,
+        language="python",
+        content="x" * 4_000,
+    )
+
+    prompt = format_context_prompt([RetrievalResult(chunk=chunk, score=0.92)], max_tokens=80)
+
+    assert "[truncated]" in prompt
+    assert len(prompt) < 1_500
+
+
 def test_extract_citations_finds_file_and_line_tags():
     text = "The curve is calibrated in [models/curve.py:10-25] and discounted in [utils/math.py:5-15 (discount)]."
     citations = extract_citations(text, retrieved_chunks=[])
@@ -130,3 +147,34 @@ async def test_rag_service_end_to_end_flow(tmp_path: Path):
     assert rag_response.citations[0].is_verified is True
     assert len(rag_response.retrieved_chunks) >= 1
     assert rag_response.strategy_used == "hybrid"
+
+
+@pytest.mark.asyncio
+async def test_reingestion_replaces_stale_chunks(tmp_path: Path):
+    repo_dir = tmp_path / "reingested_repo"
+    repo_dir.mkdir()
+    source_file = repo_dir / "notes.md"
+    source_file.write_text("\n".join(f"old line {index}" for index in range(150)), encoding="utf-8")
+    settings = Settings(
+        llm_provider="fake",
+        llm_model="fake-model",
+        openai_api_key=None,
+        request_timeout_seconds=30,
+        allowed_repository_roots=(repo_dir,),
+    )
+    vector_store = InMemoryVectorStore()
+    rag_service = RAGService(
+        vector_store=vector_store,
+        embedding_client=FakeEmbeddingClient(dimension=64),
+        llm_client=FakeLLMClient(),
+        settings=settings,
+    )
+    spec = RepositorySpec(repo_id="reingested-repo", root_path=repo_dir)
+
+    await rag_service.ingest_repository(spec)
+    assert await vector_store.count_chunks(spec.repo_id) > 1
+    source_file.write_text("replacement\n", encoding="utf-8")
+    summary = await rag_service.ingest_repository(spec)
+
+    assert await vector_store.count_chunks(spec.repo_id) == summary.chunks_created
+    assert rag_service.bm25_index.count(spec.repo_id) == summary.chunks_created

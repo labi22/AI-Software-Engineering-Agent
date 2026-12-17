@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from typing import Protocol, Sequence
 
 from .coordination import CoordinationService
@@ -100,45 +101,56 @@ class Reranker(Protocol):
 
 
 class SymbolBoostReranker:
-    """Reranker that applies relevance boosts to exact symbol and file path matches."""
+    """Apply a small tie-breaker only for an explicit, specific code symbol."""
 
     def __init__(
         self,
-        symbol_exact_boost: float = 0.25,
-        symbol_partial_boost: float = 0.10,
-        filepath_boost: float = 0.08,
+        max_relative_boost: float = 0.05,
     ) -> None:
-        self.symbol_exact_boost = symbol_exact_boost
-        self.symbol_partial_boost = symbol_partial_boost
-        self.filepath_boost = filepath_boost
+        if max_relative_boost < 0:
+            raise ValueError("max_relative_boost must be non-negative.")
+        self.max_relative_boost = max_relative_boost
+
+    @staticmethod
+    def _has_explicit_symbol(query: str, symbol_name: str) -> bool:
+        """Return true only when the query contains a code-like full identifier.
+
+        Natural language terms such as ``order``, ``data``, or ``quality`` are
+        deliberately not treated as symbols. That old behaviour overpowered
+        RRF scores and promoted callers/imports over the implementation.
+        """
+        is_specific = (
+            "_" in symbol_name
+            or "." in symbol_name
+            or any(char.isupper() for char in symbol_name)
+        )
+        if not is_specific:
+            return False
+        return bool(
+            re.search(
+                rf"(?<![A-Za-z0-9_]){re.escape(symbol_name)}(?![A-Za-z0-9_])",
+                query,
+                flags=re.IGNORECASE,
+            )
+        )
 
     def rerank(self, query: str, candidates: list[RetrievalResult]) -> list[RetrievalResult]:
         if not candidates or not query.strip():
             return candidates
 
-        query_lower = query.lower()
-        query_tokens = set(CodeTokenizer.tokenize(query))
         reranked: list[RetrievalResult] = []
 
         for res in candidates:
             chunk = res.chunk
             boost = 0.0
 
-            # 1. Exact symbol match boost
-            if chunk.symbol_name:
-                symbol_lower = chunk.symbol_name.lower()
-                # Check for exact token match or exact substring match
-                if symbol_lower in query_lower or any(
-                    t == symbol_lower or symbol_lower.endswith(f".{t}") for t in query_tokens
-                ):
-                    boost += self.symbol_exact_boost
-                elif any(t in symbol_lower for t in query_tokens):
-                    boost += self.symbol_partial_boost
-
-            # 2. File path match boost
-            path_tokens = set(CodeTokenizer.tokenize(chunk.file_path))
-            if path_tokens.intersection(query_tokens):
-                boost += self.filepath_boost
+            # RRF scores are normally around 0.03. A fixed 0.10-0.25
+            # lexical bonus swamps them, so an exact identifier match gets at
+            # most a small relative tie-breaker. Path-token and partial-token
+            # matching are intentionally excluded: generic words such as
+            # "data", "order", or "quality" are not reliable relevance cues.
+            if chunk.symbol_name and self._has_explicit_symbol(query, chunk.symbol_name):
+                boost = max(0.0, res.score) * self.max_relative_boost
 
             new_score = res.score + boost
             old_debug = res.debug_info

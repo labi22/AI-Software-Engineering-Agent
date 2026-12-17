@@ -24,6 +24,8 @@ class Settings:
     database_url: str | None = None
     chunk_size_lines: int = 60
     chunk_overlap_lines: int = 15
+    rag_context_max_tokens: int = 4000
+    rag_max_completion_tokens: int = 1024
     agent_max_steps: int = 10
     agent_step_timeout_seconds: float = 30.0
     tool_timeout_seconds: float = 30.0
@@ -96,8 +98,17 @@ class Settings:
         try:
             chunk_size = int(environment.get("CHUNK_SIZE_LINES", "60"))
             chunk_overlap = int(environment.get("CHUNK_OVERLAP_LINES", "15"))
+            rag_context_max_tokens = int(environment.get("RAG_CONTEXT_MAX_TOKENS", "4000"))
+            rag_max_completion_tokens = int(environment.get("RAG_MAX_COMPLETION_TOKENS", "1024"))
         except ValueError as error:
-            raise ValueError("CHUNK_SIZE_LINES and CHUNK_OVERLAP_LINES must be integers.") from error
+            raise ValueError(
+                "CHUNK_SIZE_LINES, CHUNK_OVERLAP_LINES, RAG_CONTEXT_MAX_TOKENS, "
+                "and RAG_MAX_COMPLETION_TOKENS must be integers."
+            ) from error
+        if chunk_size <= 0 or chunk_overlap < 0 or chunk_overlap >= chunk_size:
+            raise ValueError("CHUNK_SIZE_LINES must be positive and CHUNK_OVERLAP_LINES must be smaller.")
+        if rag_context_max_tokens <= 0 or rag_max_completion_tokens <= 0:
+            raise ValueError("RAG context and completion token budgets must be greater than zero.")
 
         try:
             agent_max_steps = int(environment.get("AGENT_MAX_STEPS", "10"))
@@ -162,6 +173,8 @@ class Settings:
             database_url=db_url,
             chunk_size_lines=chunk_size,
             chunk_overlap_lines=chunk_overlap,
+            rag_context_max_tokens=rag_context_max_tokens,
+            rag_max_completion_tokens=rag_max_completion_tokens,
             agent_max_steps=agent_max_steps,
             agent_step_timeout_seconds=agent_step_timeout,
             tool_timeout_seconds=tool_timeout,
