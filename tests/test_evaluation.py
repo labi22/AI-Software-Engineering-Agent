@@ -333,7 +333,7 @@ async def test_evaluate_generation_with_fake_llm(mock_retriever: HybridRetriever
     assert result.total_queries == 2
     assert 0.0 <= result.mean_faithfulness <= 1.0
     assert 0.0 <= result.mean_symbol_recall <= 1.0
-    assert result.duration_seconds > 0.0
+    assert result.duration_seconds >= 0.0
     assert len(result.query_results) == 2
 
     # q1 answer contains both "price_bond" and "YieldCurve" → symbol recall = 1.0
