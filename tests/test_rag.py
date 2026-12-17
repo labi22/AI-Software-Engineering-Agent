@@ -62,6 +62,7 @@ def test_format_context_prompt_caps_and_marks_oversized_context():
         file_path="src/large.py",
         start_line=1,
         end_line=500,
+        symbol_name=None,
         language="python",
         content="x" * 4_000,
     )
